@@ -985,3 +985,156 @@ When we feed $(X_{35}, X_{34}, X_{33}, X_{32})$ directly into the **exact same e
 | **Linear Layer (Diffusion)**     | Bit-level permutations (`E`, `P`, `IP`, `FP`); optimal for 1970s hardware wires, slow in software | `ShiftRows` + `MixColumns` (matrix multiplication over $GF(2^8)$); branch number = 5             | Pure 32-bit XOR + rotations: $L(B) = B \oplus (B \lll 2) \oplus (B \lll 10) \oplus (B \lll 18) \oplus (B \lll 24)$; branch number = 5          |
 | **Key Schedule Structure**       | Bit-selection (`PC-1`, `PC-2`) and circular left shifts (`SHIFTS`)                                | Byte rotations (`RotWord`), S-box (`SubWord`), and `Rcon` XORs                                   | **Same 4-branch Unbalanced Feistel structure as encryption**, using $L'(B) = B \oplus (B \lll 13) \oplus (B \lll 23)$ and constants `FK`, `CK` |
 | **Hardware/Software Footprint**  | Tiny in hardware (wire crossings are free), awkward in software                                   | Fast in software/hardware, but needs separate encrypt/decrypt circuits (~2× area if both needed) | Extremely compact: single 8-bit S-box, 32-bit word rotations, and shared encrypt/decrypt/key-schedule structure                                |
+
+
+## A5/1 and Trivium: two shift-register stream ciphers
+
+The teaching implementations are [a51_demo.py](a51_demo.py) and
+[trivium_demo.py](trivium_demo.py). Run them to see initialization, intermediate
+states, keystream output, and an encryption/decryption example:
+
+```bash
+python3 a51_demo.py
+python3 trivium_demo.py
+```
+
+Both ciphers generate a keystream from three shift registers. Their main design
+difference is **where the nonlinearity comes from**: A5/1 controls which registers
+advance, while Trivium uses nonlinear feedback and advances every register.
+
+| Property                    | A5/1                                          | Trivium                                               |
+|-----------------------------|-----------------------------------------------|-------------------------------------------------------|
+| Original purpose            | GSM radio-link encryption                     | Hardware-oriented stream cipher                       |
+| Key size                    | 64 bits                                       | 80 bits                                               |
+| Public initialization input | 22-bit frame value                            | 80-bit IV                                             |
+| Register lengths            | 19, 22, 23 bits                               | 93, 84, 111 bits                                      |
+| Total state                 | 64 bits                                       | 288 bits                                              |
+| Feedback                    | Linear XOR feedback within each register      | XOR and AND terms, with connections between registers |
+| Clocking                    | Majority rule advances two or three registers | All three registers advance each step                 |
+| Warm-up                     | 100 steps after key/frame loading             | 1,152 steps after state loading                       |
+| Output per step             | One bit                                       | One bit                                               |
+| Stream usage                | Two consecutive 114-bit directional halves    | Continuous stream, up to 2^64 bits per key/IV         |
+| Authentication              | None                                          | None                                                  |
+
+### Different sources of nonlinearity
+
+A basic linear-feedback shift register (LFSR) can have a long period, yet its
+state can be reconstructed from enough observed output. Both designs introduce
+nonlinearity beyond simple XOR feedback.
+
+A5/1 uses three clock-control bits to take a majority vote. If those bits are
+`1, 0, 1`, the majority is `1`: registers R1 and R3 advance, while R2 waits.
+The register feedback is linear, but the state-dependent movement makes the
+combined process nonlinear.
+
+Trivium clocks all registers and includes feedback terms such as:
+
+```python
+feedback = tap_value ^ (state_bit_a & state_bit_b) ^ other_register_bit
+```
+
+For bits, XOR is addition modulo 2 and AND is multiplication. Multiplying two
+state bits introduces a nonlinear term. Connections between registers mix their
+contents over successive steps.
+
+### Initialization and directional traffic
+
+```text
+A5/1:
+Zero state -> clock in key -> clock in frame -> 100 warm-up steps
+           -> 114 bits for A->B -> 114 bits for B->A
+
+Trivium:
+Load key, IV, zeros, and three ones -> 1,152 warm-up steps
+                                  -> continuous keystream
+```
+
+A5/1's 114-bit halves match the two 57-bit payload groups in a GSM normal burst.
+Both endpoints generate the same halves: A encrypts with the A->B half and B
+uses that same half to decrypt. The B->A half serves the opposite direction.
+There is no reset between halves. Unused keystream is discarded, not reassigned
+to the other direction. For a new frame input, initialize fresh registers; the
+session key can stay the same. Our API accepts the raw 22-bit initialization
+value (COUNT), not an absolute GSM frame number requiring conversion.
+
+Trivium has no built-in directional split. The surrounding protocol must assign
+keys and IVs to messages and directions. Our byte-oriented function starts a
+fresh stream on every call; repeated calls on chunks do not continue a stream.
+
+### Shared requirements and representation details
+
+Both encrypt and decrypt by XOR:
+
+```text
+ciphertext = plaintext XOR keystream
+plaintext  = ciphertext XOR keystream
+```
+
+Repeating an initialization input with the same key repeats the keystream.
+Encrypting different plaintexts with that same stream reveals their XOR when
+an observer XORs the ciphertexts. Neither cipher authenticates messages or
+detects intentional ciphertext changes.
+
+In these demos, A5/1 packs chronological output bits **MSB-first**, while Trivium
+packs them **LSB-first**. This is a byte representation convention, not the
+fundamental difference between the algorithms. The Trivium demo also documents
+the conversion needed for the linked test-vector file's key/IV display format.
+
+**Key space, state space, period, and security are different quantities.**
+Trivium's 288-bit state does not imply 288-bit security: its key has only 80 bits.
+A5/1's 64-bit state likewise does not establish 64-bit security or a period near
+2^64. Irregular clocking prevents simply combining its individual LFSR periods.
+For A5/1, only 228 output bits are used per initialization; resisting state
+recovery and attacks across frames matters more than merely avoiding a cycle
+within that short output. A long period alone does not make a cipher secure.
+
+A5/1 is broken. Trivium's 80-bit key is not a modern security target. These demos
+are for studying cipher structure, not protecting real secrets.
+
+References: [A5/1](https://en.wikipedia.org/wiki/A5/1),
+[Trivium](https://en.wikipedia.org/wiki/Trivium_(cipher)), and the
+[Trivium specification](https://www.ecrypt.eu.org/stream/p3ciphers/trivium/trivium_p3.pdf).
+
+### Sending bytes over a network: bit order versus byte order
+
+At the application level, bytes are sent in sequence. For example,
+`bytes([0x12, 0xAB])` represents byte `0x12` followed by byte `0xAB`.
+The link protocol and hardware determine how those bytes are transmitted
+physically. Depending on the link, this can involve MSB-first or LSB-first
+serialization, additional encoding, or multiple signals rather than a simple
+sequence of eight raw bits.
+
+Three separate ordering questions must not be confused:
+
+| Question                                          | What determines it?                |
+|---------------------------------------------------|------------------------------------|
+| How are generated bits packed into a byte?        | The algorithm/API convention       |
+| How is a multi-byte integer represented as bytes? | The application or protocol format |
+| How are bytes transmitted physically?             | The link protocol and hardware     |
+
+**Network byte order means big-endian for multi-byte integers.** It does not
+mean that every network physically transmits each byte MSB-first. For example,
+encoding the integer `0x1234` in network byte order gives:
+
+```text
+First byte: 0x12
+Next byte:  0x34
+```
+
+This specifies which byte comes first, not which bit travels first on the wire.
+Protocols can specify other encodings for their own fields; follow the format
+of the protocol you are implementing.
+
+For our cipher demos, preserve their documented output packing:
+
+- A5/1 places the first generated bit in the byte's MSB.
+- Trivium places the first generated bit in the byte's LSB.
+
+Send the resulting bytes normally. **Do not reverse their bits to match the
+physical network.** The receiving network stack reconstructs the byte values;
+both applications must agree on how to interpret those values.
+
+Finally, TCP preserves byte order but does not preserve individual send
+boundaries. One send may require multiple reads, and one read may contain data
+from multiple sends. Applications therefore need message framing, such as a
+length prefix, independently of their bit-packing convention.
