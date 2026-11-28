@@ -1138,3 +1138,139 @@ Finally, TCP preserves byte order but does not preserve individual send
 boundaries. One send may require multiple reads, and one read may contain data
 from multiple sends. Applications therefore need message framing, such as a
 length prefix, independently of their bit-packing convention.
+
+## RSA and DSA: keys, signatures, randomness, and performance
+
+The demos illustrate two different mathematical approaches to public-key
+signatures. See [dsa_demo.py](dsa_demo.py), [rsa_pss_demo.py](rsa_pss_demo.py),
+[rsa_pkcs1_v1_5_signature_demo.py](rsa_pkcs1_v1_5_signature_demo.py), and
+[rsa_oaep_demo.py](rsa_oaep_demo.py).
+
+| Property                   | RSA                                                                    | DSA                                                                 |
+|----------------------------|------------------------------------------------------------------------|---------------------------------------------------------------------|
+| Mathematical setting       | Arithmetic modulo n = p*q, with secret prime factors                   | An order-q subgroup of the nonzero elements modulo a public prime p |
+| Public information         | Modulus n and exponent e                                               | Domain parameters p, q, g and public value y                        |
+| Private information        | Private exponent d; commonly also p, q and CRT parameters              | Secret exponent x, with 1 <= x < q                                  |
+| Key relationship           | e*d = 1 modulo lambda(n)                                               | y = g^x modulo p                                                    |
+| Relevant hard problem      | RSA inversion; factoring n is sufficient to recover a private exponent | Discrete logarithm: recover x from g and y modulo p                 |
+| Encryption                 | Available through separate schemes such as RSA-OAEP                    | Not provided by DSA                                                 |
+| Signatures                 | RSA-PSS or RSASSA-PKCS1-v1_5                                           | DSA, with random or RFC 6979 deterministic nonce generation         |
+| Signature representation   | One modulus-width integer, encoded as bytes                            | Two integers (r, s)                                                 |
+| Usual performance tendency | Particularly fast verification with e = 65537                          | Relatively fast signing with a short subgroup exponent              |
+
+Factoring and RSA inversion are not known to be equivalent in general. Likewise,
+these hard-problem descriptions do not by themselves establish the security of
+an implementation: encoding, hashing, parameter choices, and secret handling
+also matter.
+
+### A small public exponent is not a small public key
+
+RSA commonly fixes e = 65537 = 2^16 + 1. Its sparse binary representation makes
+public operations efficient. The public key still includes the large modulus
+n: a 3072-bit RSA public key has a 3072-bit n, even though e needs only 17 bits.
+The private exponent d is derived as an inverse of e modulo lambda(n), and is
+normally large. RSA-PSS specifies signature encoding; it does not change this
+key structure.
+
+Our DSA demo generates a 3072-bit p and a 256-bit q. The private exponent x is
+at most 256 bits, while y = g^x mod p may need up to 3072 bits. Public parameters
+p, q, and g must also be available for verification. The generator g has order
+q: it generates a subgroup, not all p-1 nonzero residues modulo p.
+
+```text
+RSA: secret primes p, q -> n and lambda(n); choose e -> derive d
+DSA: public primes p, q and generator g; choose secret x -> derive public y
+```
+
+DSA's shorter secret does not automatically make it weaker. Security depends on
+the applicable attacks and the sizes of both p and q. Our RSA key generator
+currently uses a 2048-bit modulus, so its default timing is not a comparison
+with a 3072-bit RSA key.
+
+### Signing and verification
+
+RSA-PSS first hashes and encodes the message, including its salt, to obtain a
+message representative m. Signing computes s = m^d mod n. Verification computes
+s^e mod n and checks the recovered PSS encoding against the message. A signature
+is not a general-purpose way of encrypting a message with a private key.
+
+For DSA, let z be the message hash truncated to the subgroup-order bit length.
+The secret per-signature value k satisfies 1 <= k < q:
+
+```text
+r = (g^k mod p) mod q
+s = k^-1 * (z + x*r) mod q
+```
+
+The verifier checks component ranges, computes w = s^-1 mod q, and then checks:
+
+```text
+u1 = z*w mod q
+u2 = r*w mod q
+v  = ((g^u1 * y^u2) mod p) mod q
+Accept only if v == r.
+```
+
+Because y = g^x, the verification exponent corresponds to (z + x*r)/s,
+which equals k modulo q for a valid signature. Both schemes require an
+authentic public key; verification alone cannot establish whose key it is.
+
+### RSA-PSS salt and DSA's k have different roles
+
+| Property                             | RSA-PSS salt                                                                | DSA signing value k                                      |
+|--------------------------------------|-----------------------------------------------------------------------------|----------------------------------------------------------|
+| Role                                 | Randomizes message encoding                                                 | Participates in the signature equation                   |
+| Must remain secret?                  | No                                                                          | Yes                                                      |
+| Effect of disclosure                 | Does not expose the private key                                             | Allows recovery of the private key                       |
+| Repetition across different messages | Does not cause DSA's nonce-reuse attack                                     | Can expose the private key                               |
+| Deterministic option                 | Zero-length salt is permitted by PSS; a protocol may require another length | RFC 6979 derives k from the private key and message hash |
+
+If a DSA nonce is known, the private key follows directly:
+
+```text
+x = (s*k - z) * r^-1 mod q
+```
+
+If the same k signs two messages whose z values differ modulo q, their shared
+r lets an attacker recover k first:
+
+```text
+k = (z1 - z2) * (s1 - s2)^-1 mod q
+```
+
+Traditional DSA relies on fresh, unbiased secret randomness for k. Our demo
+instead implements RFC 6979's HMAC-based derivation. It changes the source of
+k, not the DSA equations or verifier. A fixed key and message produce the same
+signature, enabling exact test vectors and removing dependence on fresh signing
+randomness. Key generation still needs secure randomness. Repeating the same
+signature for the same message supplies no new independent equation; using a
+fixed or publicly predictable k across messages would be unsafe.
+
+Randomized signatures are not inherently more secure simply because they differ
+on repeated signing. PSS's randomized encoding supports its security analysis;
+RFC 6979 addresses DSA's sensitivity to nonce-generation failures. Neither
+randomization nor determinism alone prevents replay: protocols need context
+such as challenges or sequence numbers. Separate RSA key pairs should be used
+for different schemes rather than sharing one key between signing and decryption.
+
+### Performance and implementation limits
+
+A straightforward 3072-bit RSA private operation uses a generally large secret
+exponent. DSA with a 3072-bit p and 256-bit q exponentiates with a nonce of at
+most 256 bits, plus modular inversion and hashing. This makes faster DSA signing
+a reasonable expectation for these simple implementations, not a measured
+benchmark result. Production RSA commonly uses CRT to speed up private operations.
+RSA verification with e = 65537 needs relatively little exponentiation work;
+DSA verification involves two exponentiations, which optimized code can combine.
+Compare actual implementations at appropriate security levels before drawing
+performance conclusions.
+
+The demos use probable-prime generation and Python integer arithmetic; they are
+not constant-time production implementations. DSA parameter generation here
+also does not implement the full FIPS seed/provenance procedure. Verbose DSA
+output deliberately reveals x and/or k for learning and must never be used with
+real secret keys. Exact-vector and round-trip tests catch implementation errors,
+but do not prove resistance to side channels or validate randomness quality.
+
+References: [RSA schemes (RFC 8017)](https://www.rfc-editor.org/rfc/rfc8017.html)
+and [deterministic DSA/ECDSA (RFC 6979)](https://www.rfc-editor.org/rfc/rfc6979.html).
