@@ -19,7 +19,7 @@ nonce k, which reveals the private key when combined with the signature!
 Deterministic signing needs no fresh randomness, but key generation still does.
 """
 
-from hashlib import sha256
+from hashlib import sha256, new as new_hash
 from hmac import digest as hmac_digest
 from secrets import randbelow, randbits
 from typing import Iterator, Tuple
@@ -101,12 +101,13 @@ def generate_key(parameters: Parameters) -> Tuple[int, int]:
     return private_key, pow(generator, private_key, field_prime)
 
 
-def nonce_candidates(private_key: int, message_hash: bytes, subgroup_order: int) -> Iterator[int]:
-    """RFC 6979 section 3.2 with SHA-256; yield valid secret nonce candidates."""
+def nonce_candidates(private_key: int, message_hash: bytes, subgroup_order: int,
+                     hash_name: str = "sha256") -> Iterator[int]:
+    """RFC 6979 section 3.2; hash_name must match the message hash algorithm."""
     validate_private_key(private_key, subgroup_order)
-    hash_length = sha256().digest_size
+    hash_length = new_hash(hash_name).digest_size
     if not isinstance(message_hash, bytes) or len(message_hash) != hash_length:
-        raise ValueError("Expected a 32-byte SHA-256 digest")
+        raise ValueError(f"Expected a {hash_length}-byte {hash_name} digest")
     # int2octets(x) || bits2octets(H(message)); the latter truncates THEN
     # reduces modulo q, and both integers use fixed-width big-endian encoding.
     order_bytes = (subgroup_order.bit_length() + 7) // 8
@@ -115,20 +116,20 @@ def nonce_candidates(private_key: int, message_hash: bytes, subgroup_order: int)
     hmac_key = bytes(hash_length)  # RFC K: internal HMAC key, not the DSA private key.
     value = b"\x01" * hash_length  # RFC V: evolving HMAC output.
     for separator in (b"\x00", b"\x01"):
-        hmac_key = hmac_digest(hmac_key, value + separator + seed, "sha256")
-        value = hmac_digest(hmac_key, value, "sha256")
+        hmac_key = hmac_digest(hmac_key, value + separator + seed, hash_name)
+        value = hmac_digest(hmac_key, value, hash_name)
     while True:
         candidate_bytes = b""
         while len(candidate_bytes) < order_bytes:
-            value = hmac_digest(hmac_key, value, "sha256")
+            value = hmac_digest(hmac_key, value, hash_name)
             candidate_bytes += value
         candidate = bits_to_int(candidate_bytes, subgroup_order)
         # Reject out-of-range candidates rather than using % q, which biases k.
         if 1 <= candidate < subgroup_order:
             yield candidate
         # Also reached when signing asks for another k because r or s was zero.
-        hmac_key = hmac_digest(hmac_key, value + b"\x00", "sha256")
-        value = hmac_digest(hmac_key, value, "sha256")
+        hmac_key = hmac_digest(hmac_key, value + b"\x00", hash_name)
+        value = hmac_digest(hmac_key, value, hash_name)
 
 
 def dsa_sign(message: bytes, private_key: int, parameters: Parameters,
