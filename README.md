@@ -1541,3 +1541,132 @@ functional evidence, not production security.
 References: [RFC 6979](https://www.rfc-editor.org/rfc/rfc6979.html),
 [RFC 5903](https://www.rfc-editor.org/rfc/rfc5903.html), and
 [ECDSA overview](https://en.wikipedia.org/wiki/Elliptic_Curve_Digital_Signature_Algorithm).
+
+## ECDH comparison: P-256, Curve25519 and Curve448
+
+Our [P-256 demo](ecdh_demo.py) and [X25519/X448 demo](x25519_x448_demo.py)
+perform the same kind of key agreement. Alice publishes a multiple of a fixed
+base point; Bob does likewise. Each multiplies the other's public value by their
+own private scalar. Scalar multiplication gives the same shared point because
+`a(bG) = b(aG)`. The demos return one coordinate of that point as a raw secret.
+Neither exchange sends the private scalar.
+
+P-256 names a curve. X25519 and X448 name scalar-multiplication functions with
+specified byte encodings and scalar processing, using Curve25519 and Curve448
+respectively. They are ECDH building blocks; Ed25519 and Ed448 are different,
+signature schemes.
+
+### Curve parameters
+
+| Property                       | P-256                              | Curve25519               | Curve448                 |
+|--------------------------------|------------------------------------|--------------------------|--------------------------|
+| Curve equation                 | `y² = x³ - 3x + b`                 | `v² = u³ + 486662u² + u` | `v² = u³ + 156326u² + u` |
+| Field prime                    | `2^256 - 2^224 + 2^192 + 2^96 - 1` | `2^255 - 19`             | `2^448 - 2^224 - 1`      |
+| Approximate classical security | 128 bits                           | 128 bits                 | 224 bits                 |
+| Curve cofactor                 | 1                                  | 8                        | 4                        |
+
+### ECDH functions and representations
+
+The following properties describe our ECDH APIs and their encodings, rather
+than properties of the curves alone. Curve25519 is used through X25519, and
+Curve448 through X448.
+
+| Property                 | P-256 ECDH             | X25519 (Curve25519)  | X448 (Curve448)      |
+|--------------------------|------------------------|----------------------|----------------------|
+| Private input in our API | Integer `1 <= d < n`   | 32 random bytes      | 56 random bytes      |
+| Public value in our API  | Integer tuple `(x, y)` | 32-byte u-coordinate | 56-byte u-coordinate |
+| Raw shared-secret output | 32-byte x-coordinate   | 32-byte u-coordinate | 56-byte u-coordinate |
+| Output byte order        | Big-endian             | Little-endian        | Little-endian        |
+
+The field size is not the security level: a 256-bit field does not provide
+256-bit attack resistance. Curve448 offers a larger classical security margin,
+with larger values and more arithmetic. The curve definitions and X-function
+encodings are specified in [RFC 5903](https://www.rfc-editor.org/rfc/rfc5903.html#section-3.1)
+and [RFC 7748](https://www.rfc-editor.org/rfc/rfc7748.html#section-4).
+
+Our P-256 API does not implement public-key serialization. A standard SEC 1
+uncompressed P-256 public key occupies 65 bytes (`04 || x || y`); compressed
+encoding occupies 33 bytes (a prefix and x). These sizes exclude containers
+such as certificates. X25519 and X448 public keys are already fixed-width byte
+strings in our API. Equal byte lengths do not make keys interchangeable:
+Our P-256 ECDH and X25519 APIs use different curves, scalar rules and byte order.
+
+### Private keys: range selection versus clamping
+
+P-256 key generation samples uniformly from `1..n-1`, where n is the base-point
+subgroup order. Its validation rejects zero and out-of-range integers.
+
+The new demo generates random bytes and modifies selected bits inside each
+X25519 or X448 call. X25519 clears the lowest three bits, clears bit 255 and
+sets bit 254. X448 clears the lowest two bits and sets bit 447. This clamping
+makes the scalar a multiple of the curve's cofactor and fixes its highest set
+bit. It is not reduction modulo n, and it does not replace secure randomness.
+Different raw private byte strings can therefore produce the same scalar.
+Even an all-zero private input becomes nonzero after clamping, although choosing
+such a predictable input would not provide a secret key.
+
+### Arithmetic: full points versus a Montgomery ladder
+
+The P-256 implementation is designed to expose ordinary point addition. It
+stores affine `(x, y)` coordinates, represents infinity with `None`, and handles
+point doubling, inverse points and infinity explicitly. Double-and-add scans
+the private scalar's bits, doubling every step and adding when a bit is one.
+Most point operations compute a modular inverse for the slope.
+
+The new implementation keeps projective pairs `(X, Z)` representing `u = X/Z`.
+Its Montgomery ladder tracks adjacent multiples of the input point, performing
+a doubling and a differential addition for every scalar bit. Conditional swaps
+select their roles. It performs 255 or 448 iterations and only converts back
+to an affine coordinate at the end, using one modular exponentiation for the
+inverse. It never needs to reconstruct the vertical coordinate.
+
+This difference explains the structure of our code, not a universal speed
+ranking. Production P-256 implementations also use projective coordinates and
+specialized arithmetic. A timing comparison of these demos would compare both
+curve choices and implementation choices. Curve448 has a larger field and uses a longer ladder in X448. Comparing it
+with P-256 or Curve25519 also compares different security levels.
+
+### Public inputs and exceptional results
+
+Our P-256 function rejects infinity, coordinates outside `0..p-1`, points not
+on the curve, and points for which `nQ` is not infinity. For trusted P-256,
+cofactor 1 means every non-infinity curve point is already in its prime-order
+group, so the explicit subgroup check is mathematically redundant there. The
+generic validation function still performs it. A valid private scalar and
+validated P-256 public point cannot produce infinity; the final check remains
+a defensive safeguard.
+
+The X25519/X448 API deliberately has different input rules. It checks byte
+lengths, accepts noncanonical coordinates by reducing modulo p, and does not
+apply P-256's full-point membership check. X25519 ignores the top coordinate
+bit; X448 retains it. The ladder also handles inputs on the associated quadratic
+twist, so importing the P-256 validation procedure would change its behavior.
+These rules come from [RFC 7748 section 5](https://www.rfc-editor.org/rfc/rfc7748.html#section-5).
+
+Small-order inputs can produce an all-zero result after clamping. Our raw
+`x25519()` and `x448()` functions return that result, while our `ecdh()` wrapper
+rejects it using `compare_digest`. Such a secret would not depend on the local
+private key. This output check does not authenticate the peer, and is not a
+claim that the input belongs to the main curve's prime-order subgroup.
+
+### What all three still need
+
+All demos are educational: P-256 branches on secret scalar bits, and our
+Montgomery ladder uses secret-dependent conditional swaps. Python's large-integer
+arithmetic is not constant-time either. A regular ladder structure and a
+constant-time comparison do not make the entire implementation constant-time.
+Verbose traces expose private material and must not be used with real secrets.
+
+All three return raw shared secrets, not ready-to-use encryption keys. A real
+protocol authenticates the exchange and derives keys with a KDF that binds the
+secret, both public keys and protocol context. Separate directional keys can be
+derived for sending and receiving. Fresh ephemeral keys can support forward
+secrecy when authenticated appropriately and erased after use. None of these
+curves provides post-quantum security.
+
+The tests in [verify_ecdh.py](verify_ecdh.py) cover the P-256 exchange and its
+validation rules. [verify_x25519_x448.py](verify_x25519_x448.py) covers the RFC
+scalar-multiplication and exchange vectors, clamping, encoding and rejection
+behavior. Its default run includes the 1- and 1,000-iteration vectors for both
+functions; `--million` additionally runs the two long million-iteration cases.
+Passing vectors demonstrates functional agreement, not side-channel resistance.
