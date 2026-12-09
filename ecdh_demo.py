@@ -16,7 +16,7 @@ using it as an encryption key. No network protocol or KDF is implemented here.
 """
 
 from secrets import randbelow
-from typing import Optional, Tuple
+from typing import Optional, Tuple, Union
 
 Point = Optional[Tuple[int, int]]
 Curve = Tuple[int, int, int, Tuple[int, int], int]  # p, a, b, G, n
@@ -31,6 +31,23 @@ P256: Curve = (
 )
 
 
+def enumerate_points(prime: int, coefficient_a: int, coefficient_b: int) -> list[Union[tuple[int, int], None]]:
+    """List points on y² = x³ + ax + b over an odd prime field."""
+    # Map each square residue to every y that produces it.
+    # For example, modulo 17: 1 -> [1, 16].
+    square_roots: dict[int, list[int]] = {}
+    for vertical in range(prime):
+        square = vertical * vertical % prime
+        square_roots.setdefault(square, []).append(vertical)
+    points: list[Union[tuple[int, int], None]] = [None]  # Infinity.
+    for horizontal in range(prime):
+        right_side = (horizontal ** 3 + coefficient_a * horizontal + coefficient_b) % prime
+        # No entry means no y satisfies the equation for this x.
+        for vertical in square_roots.get(right_side, []):
+            points.append((horizontal, vertical))
+    return points
+
+
 def is_on_curve(point: Point, curve: Curve) -> bool:
     """Check canonical coordinates and the equation; O is on every curve."""
     if point is None:
@@ -41,7 +58,7 @@ def is_on_curve(point: Point, curve: Curve) -> bool:
     horizontal, vertical = point
     return (type(horizontal) is int and type(vertical) is int
             and 0 <= horizontal < field_prime and 0 <= vertical < field_prime
-            and (vertical * vertical - horizontal**3
+            and (vertical * vertical - horizontal ** 3
                  - coefficient_a * horizontal - coefficient_b) % field_prime == 0)
 
 
@@ -157,6 +174,9 @@ def demonstrate(curve: Curve, trace: bool) -> None:
 
 def main() -> None:
     print("Toy curve: y^2 = x^3 + 2x + 2 modulo 17; G=(5,1), n=19")
+    points = enumerate_points(TOY_CURVE[0], TOY_CURVE[1], TOY_CURVE[2])
+    print(points)
+    print(f"Total points: {len(points)}, Trace: {TOY_CURVE[0] + 1 - len(points)}")  ## 19 points, trace = -1
     demonstrate(TOY_CURVE, trace=True)
     print("\nP-256: fresh keys; arithmetic trace omitted for readability")
     demonstrate(P256, trace=False)
