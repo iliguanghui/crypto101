@@ -1670,3 +1670,58 @@ scalar-multiplication and exchange vectors, clamping, encoding and rejection
 behavior. Its default run includes the 1- and 1,000-iteration vectors for both
 functions; `--million` additionally runs the two long million-iteration cases.
 Passing vectors demonstrates functional agreement, not side-channel resistance.
+
+## scrypt (RFC 7914)
+
+**scrypt** is a **memory-hard key derivation function (KDF)** designed by Colin Percival in 2009 (standardized in [RFC 7914](https://www.rfc-editor.org/rfc/rfc7914.html)). It is used to turn a password or passphrase into a cryptographic key (or a stored password hash), and is also used as a proof-of-work algorithm in cryptocurrencies like Litecoin and Dogecoin.
+
+### Why scrypt exists: Memory-hardness
+
+Older KDFs like **PBKDF2** slow down brute-force attacks only by requiring more **CPU cycles**. The problem is that attackers can use GPUs or custom chips (ASICs) with thousands of tiny, cheap arithmetic cores to test billions of passwords per second.
+
+`scrypt` makes parallel hardware attacks expensive by requiring a **large amount of fast RAM** for every single password guess. On an ASIC or GPU, memory takes up far more silicon area and power than simple hashing logic, limiting how many guesses an attacker can run in parallel.
+
+### Core parameters
+
+When calling `scrypt(password, salt, N, r, p, dkLen)`, you tune its cost with three parameters:
+
+- **`N`** (CPU/memory cost): Must be a power of 2 (e.g., $2^{14}$ to $2^{20}$). Controls both the number of mixing steps and the number of entries stored in RAM.
+- **`r`** (block size): Scales the size of each memory block (`128 * r` bytes). Commonly set to `8`.
+- **`p`** (parallelization): Number of independent mixing pipelines to run (can be computed in parallel across CPU cores). Commonly set to `1`.
+- **`dkLen`**: Length of the final derived key in bytes.
+
+**Memory required** (per parallel thread) is roughly:
+
+$$\text{Memory} \approx 128 \cdot r \cdot N \text{ bytes}$$
+
+For example, with `N = 2^17` (131,072), `r = 8`, and `p = 1`:
+
+$$128 \times 8 \times 131{,}072 = 128\text{ MiB}$$
+
+### How it works (3 stages)
+
+1. **Initial expansion (`PBKDF2-HMAC-SHA256`)**  
+   Takes the password and salt and runs 1 iteration of PBKDF2 to produce `p` large blocks, each `128 * r` bytes long.
+2. **Memory-hard mixing (`ROMix`)**  
+   Each of the `p` blocks is passed through `ROMix`, which has two phases using a fast permutation function (`BlockMix`, built on **Salsa20/8**):
+   - **Fill phase:** Repeatedly mixes the block `N` times, saving every intermediate result in a big array `V[0 ... N-1]` in RAM.
+   - **Lookup phase:** Runs another `N` iterations. In each step, it takes part of the current block as an unpredictable index `j`, XORs the current block with `V[j]`, and mixes it again.
+
+   Because `j` depends on the result of the previous step, the lookups are pseudo-random and cannot be predicted in advance. An attacker must either **keep all of `V` in fast RAM** or **recompute `V[j]` on the fly** (paying a huge speed penalty).
+3. **Final key derivation (`PBKDF2-HMAC-SHA256`)**  
+   Concatenates the `p` mixed blocks and runs 1 more iteration of PBKDF2 with the original password to output a key of `dkLen` bytes.
+
+### How it compares to other KDFs
+
+| Algorithm    | Memory usage           | Strengths / Trade-offs                                                                                                                               |
+|--------------|------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------|
+| **PBKDF2**   | Negligible             | Widely compliant (FIPS), but weak against GPU/ASIC cracking.                                                                                         |
+| **bcrypt**   | Fixed (4 KiB)          | Battle-tested and resists GPUs decently, but 4 KiB is small enough for FPGAs/ASICs.                                                                  |
+| **scrypt**   | Configurable (MBs–GBs) | Strong ASIC/GPU resistance and widely available in standard libraries (Python, Node.js, Go). Memory and time are tightly coupled via `N`.            |
+| **Argon2id** | Configurable (MBs–GBs) | Modern default for new systems. Lets you tune CPU time and RAM independently, and has stronger resistance to cache-timing side-channel attacks.      |
+
+### Practical guidance
+
+- **When to use it:** `scrypt` is still considered secure and is a great choice when **Argon2id** isn't available natively (for example, in Node.js's built-in `crypto.scrypt` or Python's `hashlib.scrypt`). For greenfield password hashing where Argon2id is available, prefer **Argon2id**.
+- **Typical parameters (OWASP guidance):** Use a unique random salt (at least 16 bytes) and parameters such as `N = 2^17, r = 8, p = 1` (128 MiB) or `N = 2^16, r = 8, p = 1` (64 MiB), adjusting `N` based on your server's RAM and acceptable login latency.
+- **Watch out for DoS:** Because every verification allocates tens of megabytes of RAM, limit concurrent scrypt calls on a web server so an attacker can't exhaust your memory by flooding login requests.
