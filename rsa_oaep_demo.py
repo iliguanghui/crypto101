@@ -4,15 +4,21 @@ Teaching code: the trace reveals the OAEP seed and Python's private-key
 operations are not constant-time. Use a vetted library for real secrets.
 """
 
-from hashlib import sha256
 from hmac import compare_digest
 from math import gcd
 from secrets import randbelow, randbits, token_bytes
-from typing import Tuple
+from typing import Callable, Dict, Tuple
+
+from hmac_demo import HASH_FUNCTIONS
 
 PUBLIC_EXPONENT = 65537
 PRIME_BITS = 1024
-HASH_BYTES = sha256().digest_size
+
+MGF1_HASHES: Dict[str, Tuple[Callable[[bytes], bytes], int]] = {
+    name: (HASH_FUNCTIONS[name][0], HASH_FUNCTIONS[name][2])
+    for name in ("sha256", "sha384", "sha512")
+}
+SHA256_HASH, HASH_BYTES = MGF1_HASHES["sha256"]
 
 
 # Follow one message through the demo:
@@ -87,16 +93,17 @@ def generate_key() -> Tuple[int, int]:
     return modulus, pow(PUBLIC_EXPONENT, -1, totient)
 
 
-def mgf1(seed: bytes, mask_length: int) -> bytes:
-    """Generate exactly mask_length bytes with MGF1 and SHA-256."""
-    if not 0 <= mask_length <= (1 << 32) * HASH_BYTES:
+def mgf1(seed: bytes, mask_length: int, hash_algorithm: str = "sha256") -> bytes:
+    """Generate exactly mask_length bytes with MGF1 and the chosen hash algorithm."""
+    if hash_algorithm not in MGF1_HASHES:
+        raise ValueError(f"Unsupported MGF1 hash algorithm: {hash_algorithm}")
+    hash_function, digest_bytes = MGF1_HASHES[hash_algorithm]
+    if not 0 <= mask_length <= (1 << 32) * digest_bytes:
         raise ValueError("Mask length outside the range supported by MGF1")
     mask = bytearray()
-    # One SHA-256 digest gives 32 bytes. To mask, say, 40 bytes, hash the
-    # seed with counter 0 and then counter 1; use 32 + 8 bytes. Both sides
-    # encode each counter in four bytes so they reproduce the same mask.
-    for counter in range((mask_length + HASH_BYTES - 1) // HASH_BYTES):
-        mask.extend(sha256(seed + counter.to_bytes(4, "big")).digest())
+    # Each hash block gives digest_bytes bytes; counter is encoded in four big-endian bytes.
+    for counter in range((mask_length + digest_bytes - 1) // digest_bytes):
+        mask.extend(hash_function(seed + counter.to_bytes(4, "big")))
     return bytes(mask[:mask_length])
 
 
@@ -138,7 +145,7 @@ def rsa_encrypt(message: bytes, modulus: int, public_exponent: int,
 
     # Both sides must agree on the label; it is not included in the ciphertext.
     # Data block layout: [label hash | zero padding | 01 | original message].
-    data_block = sha256(label).digest() + bytes(padding_length) + b"\x01" + message
+    data_block = SHA256_HASH(label) + bytes(padding_length) + b"\x01" + message
     seed = token_bytes(HASH_BYTES)  # Fresh randomness for every encryption.
     # Mask in two steps: the seed masks the block, then the masked block
     # masks the seed. The receiver can undo both without a separate seed.
@@ -180,7 +187,7 @@ def rsa_decrypt(ciphertext: bytes, modulus: int, private_exponent: int,
     # Compare fixed-size hashes without data-dependent comparison timing.
     # Padding scanning and Python's private exponentiation are still not
     # constant-time: this does not harden the entire decryption operation.
-    label_matches = compare_digest(data_block[:HASH_BYTES], sha256(label).digest())
+    label_matches = compare_digest(data_block[:HASH_BYTES], SHA256_HASH(label))
     if encoded[0] != 0 or not label_matches or not tail.startswith(b"\x01"):
         raise ValueError("Invalid ciphertext")
     return tail[1:]

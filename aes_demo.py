@@ -27,7 +27,10 @@ State = List[List[int]]
 ByteInput = Union[bytes, bytearray]
 
 BLOCK_BYTES: int = 16
-VALID_KEY_BYTES: Tuple[int, ...] = (16, 24, 32)
+AES_128_KEY_BYTES: int = 16
+AES_192_KEY_BYTES: int = 24
+AES_256_KEY_BYTES: int = 32
+VALID_KEY_BYTES: Tuple[int, ...] = (AES_128_KEY_BYTES, AES_192_KEY_BYTES, AES_256_KEY_BYTES)
 STATE_DIMENSION: int = 4
 FIELD_POLYNOMIAL: int = 0x11B  # x^8 + x^4 + x^3 + x + 1.
 

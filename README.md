@@ -1725,3 +1725,50 @@ $$128 \times 8 \times 131{,}072 = 128\text{ MiB}$$
 - **When to use it:** `scrypt` is still considered secure and is a great choice when **Argon2id** isn't available natively (for example, in Node.js's built-in `crypto.scrypt` or Python's `hashlib.scrypt`). For greenfield password hashing where Argon2id is available, prefer **Argon2id**.
 - **Typical parameters (OWASP guidance):** Use a unique random salt (at least 16 bytes) and parameters such as `N = 2^17, r = 8, p = 1` (128 MiB) or `N = 2^16, r = 8, p = 1` (64 MiB), adjusting `N` based on your server's RAM and acceptable login latency.
 - **Watch out for DoS:** Because every verification allocates tens of megabytes of RAM, limit concurrent scrypt calls on a web server so an attacker can't exhaust your memory by flooding login requests.
+
+## JWT: JWS vs JWE (RFC 7519)
+
+Both **JWS JWT** and **JWE JWT** carry the exact same JSON Claims Set ([RFC 7519](https://www.rfc-editor.org/rfc/rfc7519.html)), wrapped in two different JOSE envelopes: **JWS** (signing, [RFC 7515](https://www.rfc-editor.org/rfc/rfc7515.html)) vs **JWE** (encryption, [RFC 7516](https://www.rfc-editor.org/rfc/rfc7516.html)). The local implementations in [jws_demo.py](jws_demo.py) and [jwe_demo.py](jwe_demo.py) cover JWS JWTs (signed and unsecured), JWE JWTs (encrypted), and Nested JWTs.
+
+### Wire format (Compact Serialization)
+
+```text
+JWS JWT (3 Base64url segments — signed, readable plaintext)
+┌──────────────┐   ┌────────────────┐   ┌───────────────┐
+│ JOSE Header  │ . │ JWT Claims Set │ . │ JWS Signature │
+└──────────────┘   └────────────────┘   └───────────────┘
+       └────────────── signed over ──────────────┘
+
+JWE JWT (5 Base64url segments — encrypted, opaque ciphertext)
+┌──────────────┐   ┌───────────────┐   ┌────┐   ┌────────────┐   ┌──────────┐
+│ JOSE Header  │ . │ Encrypted Key │ . │ IV │ . │ Ciphertext │ . │ Auth Tag │
+└──────────────┘   └───────────────┘   └────┘   └────────────┘   └──────────┘
+       │                                               ▲               ▲
+       └─────── authenticated as AAD (not encrypted) ──┴─── AEAD ──────┘
+```
+
+### Side-by-side comparison
+
+| Dimension                                    | JWS JWT (RFC 7515)                                                                                             | JWE JWT (RFC 7516)                                                                                          |
+|----------------------------------------------|----------------------------------------------------------------------------------------------------------------|-------------------------------------------------------------------------------------------------------------|
+| **Primary goal**                             | **Integrity & authenticity** (proves claims weren't altered and came from a key holder)                        | **Confidentiality + integrity** (hides claims from anyone without the decryption key)                       |
+| **Payload visibility**                       | Plaintext JSON (anyone can Base64url-decode and read it)                                                       | Encrypted bytes (unreadable without the key)                                                                |
+| **Header visibility**                        | Plaintext JSON                                                                                                 | Plaintext JSON (authenticated as AAD, never encrypted)                                                      |
+| **Required header fields**                   | `alg` (signature/MAC algorithm)                                                                                | `alg` (key management algorithm) **and** `enc` (AEAD content encryption algorithm)                          |
+| **Typical algorithms (RFC 7518 / RFC 9864)** | Symmetric MAC: `HS256/384/512`<br>Asymmetric sig: `RS*`, `PS*`, `ES*`, `Ed25519`, `Ed448`<br>Unsecured: `none` | Key mgmt (`alg`): `RSA-OAEP-256`, `A256KW`, `ECDH-ES`, `dir`<br>Content (`enc`): `A256GCM`, `A128CBC-HS256` |
+| **Asymmetric key roles**                     | Sender signs with **sender's private key**; anyone with **sender's public key** can verify                     | Sender encrypts with **recipient's public key**; only **recipient's private key** can decrypt               |
+| **Token size & cost**                        | Smaller, faster                                                                                                | Larger (adds CEK/IV/Tag), slightly heavier                                                                  |
+| **Typical use cases**                        | OAuth 2.0 / OIDC ID tokens, stateless API auth tokens with non-sensitive claims (`sub`, `exp`, `scope`)        | Tokens carrying PII, secrets, or internal data across untrusted clients/proxies                             |
+
+### Nested JWT: When you need both (RFC 7519 Section 5.2)
+
+- **JWS alone** doesn't hide sensitive claims.
+- **JWE alone** (with asymmetric key wrap like `RSA-OAEP-256`) doesn't prove *who* created the token—anyone who has the recipient's public key could encrypt a forged claims set.
+- To get **both confidentiality and sender authenticity**, RFC 7519 defines a **Nested JWT** (sign-then-encrypt):
+  1. Sign the claims as a **JWS JWT**.
+  2. Encrypt that entire JWS string as the plaintext of a **JWE JWT**, setting `"cty": "JWT"` in the outer JWE header so the recipient knows to decrypt first and then verify the inner JWS.
+
+### Common misconceptions
+
+- **"Base64url hides my JWS claims":** False — Base64url is encoding, not encryption; never put passwords or secrets inside a JWS.
+- **"JWE encrypts the header too":** False — the JWE Protected Header is still Base64url-encoded plaintext (otherwise the receiver wouldn't know which `alg`/`enc`/`kid` to use to decrypt), though it *is* integrity-protected as AEAD Additional Authenticated Data (AAD).
